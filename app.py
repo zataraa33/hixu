@@ -1,1265 +1,854 @@
-import base64
-import re
-import time
-from collections import defaultdict, deque
-import requests
-from flask import Flask, render_template_string, request, jsonify
+import os
+import io
+import uuid
+import zipfile
+import sqlite3
+import secrets
+from datetime import datetime
+from functools import wraps
+from pathlib import Path
 
+from flask import (
+    Flask, request, session, redirect, url_for, render_template_string,
+    send_file, jsonify, flash, abort
+)
+from werkzeug.security import generate_password_hash, check_password_hash
+from werkzeug.utils import secure_filename
+
+# مكتبات معالجة المستندات (تُحمّل عند الحاجة لتحسين الأداء على الجوال)
+def get_pypdf():
+    import pypdf
+    return pypdf
+
+def get_fitz():
+    import fitz  # PyMuPDF
+    return fitz
+
+def get_pil():
+    from PIL import Image
+    return Image
+
+# ================== الإعدادات الأساسية ==================
 app = Flask(__name__)
+app.config['SECRET_KEY'] = os.environ.get('WARAQA_SECRET_KEY', secrets.token_hex(32))
+app.config['MAX_CONTENT_LENGTH'] = 30 * 1024 * 1024  # 30 MB حد أقصى
+BASE_DIR = Path(__file__).resolve().parent
+UPLOAD_DIR = BASE_DIR / 'waraqa_uploads'
+OUTPUT_DIR = BASE_DIR / 'waraqa_outputs'
+DB_PATH = BASE_DIR / 'waraqa.db'
 
-# بيانات حساب Cloudflare
-ACCOUNT_ID = "c7fe0cd5cf1cc4f1e67a7718539cbe8c"
-API_TOKEN = "cfut_k3N2CBkZpsFkcQgSxkJSZ46d0hD0rjMcNLea03TU99c07f39"
+UPLOAD_DIR.mkdir(exist_ok=True)
+OUTPUT_DIR.mkdir(exist_ok=True)
 
-IMAGE_MODEL = "@cf/black-forest-labs/flux-1-schnell"
-CHAT_MODELS = [
-    "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
-    "@cf/meta/llama-3.1-8b-instruct",
+ALLOWED_EXTENSIONS = {'pdf', 'png', 'jpg', 'jpeg', 'webp', 'txt', 'docx', 'xlsx'}
+
+def allowed_file(filename):
+    return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+def generate_safe_name(ext):
+    return f"{uuid.uuid4().hex}.{ext}"
+
+# ================== قاعدة البيانات ==================
+def get_db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    with get_db() as conn:
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                email TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                plan TEXT DEFAULT 'free',
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP
+            )
+        ''')
+        conn.execute('''
+            CREATE TABLE IF NOT EXISTS files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER,
+                tool_slug TEXT NOT NULL,
+                original_name TEXT NOT NULL,
+                output_filename TEXT NOT NULL,
+                file_size INTEGER DEFAULT 0,
+                created_at TEXT DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY(user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+        ''')
+        conn.commit()
+
+init_db()
+
+# ================== حماية الصفحات و CSRF ==================
+@app.before_request
+def csrf_protect():
+    if 'csrf_token' not in session:
+        session['csrf_token'] = secrets.token_hex(16)
+
+def login_required(f):
+    @wraps(f)
+    def decorated(*args, **kwargs):
+        if 'user_id' not in session:
+            flash('يرجى تسجيل الدخول للوصول إلى هذه الصفحة.', 'warning')
+            return redirect(url_for('login'))
+        return f(*args, **kwargs)
+    return decorated
+
+# ================== قائمة الأدوات ==================
+TOOLS = [
+    # التنظيم
+    {'slug': 'merge', 'cat': 'organize', 'icon': 'fa-layer-group', 'title': 'دمج PDF', 'desc': 'اجمع عدة ملفات PDF في مستند واحد مرتب.'},
+    {'slug': 'split', 'cat': 'organize', 'icon': 'fa-scissors', 'title': 'تقسيم PDF', 'desc': 'قسم مستند PDF إلى صفحات منفصلة في ملف ZIP.'},
+    {'slug': 'extract', 'cat': 'organize', 'icon': 'fa-file-export', 'title': 'استخراج صفحات', 'desc': 'استخرج صفحات محددة (مثال: 1,3-5) في ملف جديد.'},
+    {'slug': 'delete', 'cat': 'organize', 'icon': 'fa-trash-can', 'title': 'حذف صفحات', 'desc': 'احذف صفحات غير مرغوب فيها من مستند PDF.'},
+    {'slug': 'rotate', 'cat': 'organize', 'icon': 'fa-rotate-right', 'title': 'تدوير الصفحات', 'desc': 'قم بتدوير صفحات المستند بزاوية 90 أو 180 أو 270 درجة.'},
+    {'slug': 'duplicate', 'cat': 'organize', 'icon': 'fa-clone', 'title': 'تكرار صفحات', 'desc': 'كرر صفحة معينة داخل ملف PDF عدة مرات.'},
+    # الضغط والتحسين
+    {'slug': 'compress', 'cat': 'optimize', 'icon': 'fa-file-zipper', 'title': 'ضغط PDF', 'desc': 'تقليل حجم ملف PDF مع الحفاظ على وضوح المحتوى.'},
+    # التعديل والحماية
+    {'slug': 'watermark', 'cat': 'edit', 'icon': 'fa-stamp', 'title': 'إضافة علامة مائية', 'desc': 'أضف نص علامة مائية مائل على جميع الصفحات.'},
+    {'slug': 'page-numbers', 'cat': 'edit', 'icon': 'fa-list-ol', 'title': 'أرقام الصفحات', 'desc': 'إضافة ترقيم تلقائي في أسفل كل صفحة.'},
+    {'slug': 'protect', 'cat': 'edit', 'icon': 'fa-lock', 'title': 'حماية بكلمة مرور', 'desc': 'تشفير ملف PDF وحمايته بكلمة مرور قوية.'},
+    {'slug': 'unlock', 'cat': 'edit', 'icon': 'fa-lock-open', 'title': 'إزالة كلمة المرور', 'desc': 'فك تشفير ملف PDF عند توفر كلمة المرور الصحيحة.'},
+    # التحويل
+    {'slug': 'img-to-pdf', 'cat': 'convert', 'icon': 'fa-images', 'title': 'صور إلى PDF', 'desc': 'حول صورة أو مجموعة صور (JPG/PNG) إلى ملف PDF واحد.'},
+    {'slug': 'pdf-to-jpg', 'cat': 'convert', 'icon': 'fa-file-image', 'title': 'PDF إلى صور JPG', 'desc': 'حول صفحات PDF إلى صور عالية الدقة داخل ملف ZIP.'},
+    {'slug': 'pdf-to-text', 'cat': 'convert', 'icon': 'fa-file-lines', 'title': 'استخراج النصوص', 'desc': 'استخرج كافة النصوص من ملف PDF إلى ملف نصي TXT.'},
+    {'slug': 'pdf-to-word', 'cat': 'convert', 'icon': 'fa-file-word', 'title': 'PDF إلى Word', 'desc': 'استخراج نصوص PDF وتنسيقها في مستند DOCX.'},
+    {'slug': 'text-to-pdf', 'cat': 'convert', 'icon': 'fa-font', 'title': 'نص إلى PDF', 'desc': 'حول أي نص مكتوب إلى مستند PDF منسق.'},
+    {'slug': 'extract-images', 'cat': 'convert', 'icon': 'fa-photo-film', 'title': 'استخراج الصور', 'desc': 'استخرج جميع الصور المضمنة داخل ملف PDF.'},
+    # الذكاء الاصطناعي
+    {'slug': 'ai-summary', 'cat': 'ai', 'icon': 'fa-wand-magic-sparkles', 'title': 'ملخص ذكي للنص', 'desc': 'تحليل واستخراج أهم النقاط والأفكار من المستند.'},
 ]
 
-APP_NAME = "Hoppy"
-COMPANY_NAME = "Kether"
-IMAGE_LIMIT = 2
-REFUSAL_MESSAGE = "اعتذر لايمكنني توليد هذا نمط"
+TOOLS_MAP = {t['slug']: t for t in TOOLS}
 
-BLOCKED_PATTERNS = [
-    r"\b(nsfw|porn|porno|pornography|xxx|hentai|erotic|explicit|nude|nudes|naked|topless|sex|sexual|orgasm|fetish|bdsm|incest|bestiality|zoophilia|rape|molest|gore|snuff)\b",
-    r"\b(teen\s*nude|underage|child\s*(sex|porn|nude)|csam)\b",
-    r"(اباحي|إباحي|بورنو|عاري|عارية|تعري|سكس|جنس|ممارسة\s*الجنس|قذف|شهوة|هنتاي|اغتصاب|تحرش|شذوذ|لواط|سحاق|دماء\s*وحشية|تقطيع\s*جثث)",
-]
-
-RATE_LIMIT_MAX = 120
-RATE_LIMIT_WINDOW_SEC = 3600
-ip_requests = defaultdict(deque)
-image_usage_by_ip = defaultdict(int)
-
-
-def get_client_ip() -> str:
-    forwarded = request.headers.get("X-Forwarded-For", "")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return (request.remote_addr or "unknown").strip()
-
-
-def is_rate_limited(ip_addr: str) -> bool:
-    now = time.time()
-    q = ip_requests[ip_addr]
-    while q and (now - q[0]) > RATE_LIMIT_WINDOW_SEC:
-        q.popleft()
-    if len(q) >= RATE_LIMIT_MAX:
-        return True
-    q.append(now)
-    return False
-
-
-def is_inappropriate_prompt(text: str) -> bool:
-    cleaned = (text or "").lower().strip()
-    for pattern in BLOCKED_PATTERNS:
-        if re.search(pattern, cleaned, flags=re.IGNORECASE):
-            return True
-    return False
-
-
-def extract_base64_image(response: requests.Response):
-    content_type = (response.headers.get("Content-Type") or "").lower()
-    if "application/json" in content_type:
-        data = response.json()
-        if isinstance(data, dict):
-            result = data.get("result")
-            if isinstance(result, dict) and result.get("image"):
-                return result["image"]
-            if data.get("image"):
-                return data["image"]
-        return None
-    if response.content:
-        return base64.b64encode(response.content).decode("utf-8")
-    return None
-
-
-def extract_chat_reply(data: dict) -> str:
-    if not isinstance(data, dict):
-        return ""
-    res = data.get("result")
-    if isinstance(res, dict):
-        for key in ("response", "reply", "text", "content", "output_text"):
-            val = res.get(key)
-            if isinstance(val, str) and val.strip():
-                return val.strip()
-        choices = res.get("choices")
-        if isinstance(choices, list) and choices:
-            msg = choices[0].get("message") or {}
-            if isinstance(msg.get("content"), str) and msg["content"].strip():
-                return msg["content"].strip()
-    if isinstance(res, str) and res.strip():
-        return res.strip()
-    return ""
-
-
-HTML_PAGE = """
+# ================== القالب الأساسي HTML/CSS/JS ==================
+BASE_HTML = r'''
 <!DOCTYPE html>
-<html lang="ar" dir="rtl" data-theme="blue">
+<html lang="ar" dir="rtl" data-theme="light">
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Hoppy — Kether</title>
-    <link rel="preconnect" href="https://fonts.googleapis.com">
-    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <title>{{ title }} | وَرَقة WARAQA</title>
+    <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;600;700;800&display=swap" rel="stylesheet">
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
     <style>
         :root {
-            --bg-main: #060d1f;
-            --bg-side: #071126;
-            --bg-card: rgba(15, 27, 56, 0.74);
-            --bg-cmd: rgba(12, 23, 49, 0.92);
-            --bg-stream: rgba(7, 15, 34, 0.72);
-            --border-soft: rgba(148, 163, 184, 0.18);
-            --text-main: #f8fafc;
-            --text-muted: #94a3b8;
-            --accent: #2563eb;
-            --accent-glow: rgba(59, 130, 246, 0.55);
-            --orb-1: #93c5fd;
-            --orb-2: #3b82f6;
-            --orb-3: #1d4ed8;
-            --orb-4: #09132b;
-            --glow-radial: radial-gradient(circle at 50% 24%, rgba(37, 99, 235, 0.36) 0%, rgba(11, 24, 56, 0.52) 40%, #060d1f 76%);
-        }
-
-        html[data-theme="dark"] {
-            --bg-main: #090b10;
-            --bg-side: #0d1017;
-            --bg-card: rgba(20, 24, 34, 0.82);
-            --bg-cmd: rgba(16, 20, 29, 0.95);
-            --bg-stream: rgba(11, 14, 21, 0.78);
-            --border-soft: rgba(148, 163, 184, 0.14);
-            --text-main: #f3f4f6;
-            --text-muted: #9ca3af;
-            --accent: #3b82f6;
-            --accent-glow: rgba(56, 189, 248, 0.45);
-            --orb-1: #bae6fd;
-            --orb-2: #38bdf8;
-            --orb-3: #1d4ed8;
-            --orb-4: #090b10;
-            --glow-radial: radial-gradient(circle at 50% 24%, rgba(56, 189, 248, 0.16) 0%, rgba(15, 23, 42, 0.35) 45%, #090b10 78%);
-        }
-
-        html[data-theme="light"] {
-            --bg-main: #f1f5f9;
-            --bg-side: #e2e8f0;
-            --bg-card: rgba(255, 255, 255, 0.9);
-            --bg-cmd: rgba(255, 255, 255, 0.96);
-            --bg-stream: rgba(255, 255, 255, 0.85);
-            --border-soft: rgba(15, 23, 42, 0.14);
-            --text-main: #0f172a;
-            --text-muted: #475569;
-            --accent: #2563eb;
-            --accent-glow: rgba(37, 99, 235, 0.35);
-            --orb-1: #dbeafe;
-            --orb-2: #3b82f6;
-            --orb-3: #1d4ed8;
-            --orb-4: #1e3a8a;
-            --glow-radial: radial-gradient(circle at 50% 24%, rgba(59, 130, 246, 0.18) 0%, rgba(219, 234, 254, 0.45) 48%, #f1f5f9 80%);
-        }
-
-        * {
-            box-sizing: border-box;
-            margin: 0;
-            padding: 0;
-            font-family: 'IBM Plex Sans Arabic', system-ui, -apple-system, 'Segoe UI', Tahoma, sans-serif;
-        }
-
-        body {
-            background: var(--bg-main);
-            color: var(--text-main);
-            min-height: 100dvh;
-            display: flex;
-            overflow-x: hidden;
-            transition: background 0.25s ease, color 0.25s ease;
-        }
-
-        .splash-screen {
-            position: fixed;
-            inset: 0;
-            z-index: 200;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            padding: clamp(16px, 4vw, 32px);
-            background: #040814;
-            overflow: hidden;
-            transition: opacity 0.35s ease, visibility 0.35s ease;
-        }
-
-        .splash-screen.hidden {
-            opacity: 0;
-            visibility: hidden;
-            pointer-events: none;
-        }
-
-        .splash-bg {
-            position: absolute;
-            inset: -25%;
-            background:
-                radial-gradient(circle at 22% 28%, rgba(37, 99, 235, 0.46), transparent 45%),
-                radial-gradient(circle at 78% 72%, rgba(14, 165, 233, 0.32), transparent 48%),
-                radial-gradient(circle at 50% 50%, rgba(15, 23, 42, 0.9), #03060f 75%);
-            filter: blur(22px);
-            animation: bgShift 9s ease-in-out infinite alternate;
-        }
-
-        @keyframes bgShift {
-            0% { transform: translate(-2%, -2%) scale(1) rotate(0deg); }
-            50% { transform: translate(2.5%, -1.5%) scale(1.06) rotate(4deg); }
-            100% { transform: translate(-1.5%, 2.5%) scale(1.03) rotate(-3deg); }
-        }
-
-        .splash-card {
-            position: relative;
-            z-index: 2;
-            width: min(540px, 94vw);
-            background: rgba(8, 15, 34, 0.78);
-            border: 1px solid rgba(96, 165, 250, 0.28);
-            border-radius: 26px;
-            padding: clamp(24px, 5vw, 44px) clamp(18px, 4vw, 36px);
-            text-align: center;
-            backdrop-filter: blur(16px);
-            box-shadow: 0 24px 70px rgba(0, 0, 0, 0.65), 0 0 40px rgba(37, 99, 235, 0.22);
-            display: flex;
-            flex-direction: column;
-            align-items: center;
-            gap: 16px;
-        }
-
-        .splash-badge {
-            display: inline-flex;
-            align-items: center;
-            gap: 8px;
-            padding: 5px 14px;
-            border-radius: 999px;
-            font-size: 0.8rem;
-            font-weight: 600;
-            color: #93c5fd;
-            background: rgba(37, 99, 235, 0.16);
-            border: 1px solid rgba(96, 165, 250, 0.32);
-        }
-
-        .splash-company {
-            font-size: clamp(2.1rem, 6vw, 3.1rem);
-            font-weight: 700;
-            letter-spacing: 0.04em;
-            background: linear-gradient(135deg, #ffffff 0%, #93c5fd 55%, #38bdf8 100%);
-            -webkit-background-clip: text;
-            -webkit-text-fill-color: transparent;
-            line-height: 1.15;
-        }
-
-        .splash-desc {
-            font-size: clamp(0.95rem, 2.2vw, 1.1rem);
-            color: #cbd5e1;
-            max-width: 420px;
-            line-height: 1.7;
-        }
-
-        .splash-actions {
-            width: 100%;
-            display: flex;
-            flex-direction: column;
-            gap: 10px;
-            margin-top: 6px;
-        }
-
-        .enter-btn {
-            width: 100%;
-            padding: 14px 22px;
-            border-radius: 15px;
-            border: 1px solid rgba(147, 197, 253, 0.45);
-            background: linear-gradient(135deg, #1d4ed8 0%, #2563eb 55%, #0284c7 100%);
-            color: #ffffff;
-            font-size: clamp(0.98rem, 2vw, 1.08rem);
-            font-weight: 700;
-            cursor: pointer;
-            box-shadow: 0 10px 30px rgba(37, 99, 235, 0.45);
-            transition: transform 0.18s ease, box-shadow 0.18s ease;
-        }
-
-        .enter-btn:hover {
-            transform: translateY(-2px);
-            box-shadow: 0 14px 36px rgba(59, 130, 246, 0.62);
-        }
-
-        .lang-switch-btn {
-            align-self: center;
-            padding: 9px 18px;
-            border-radius: 999px;
-            border: 1px solid rgba(148, 163, 184, 0.28);
-            background: rgba(15, 23, 42, 0.72);
-            color: #e2e8f0;
-            font-size: 0.88rem;
-            font-weight: 600;
-            cursor: pointer;
-        }
-
-        .sidebar {
-            width: clamp(200px, 20vw, 240px);
-            background: var(--bg-side);
-            border-inline-end: 1px solid var(--border-soft);
-            display: flex;
-            flex-direction: column;
-            padding: 14px 10px;
-            gap: 10px;
-            flex-shrink: 0;
-        }
-
-        .side-top {
-            display: flex;
-            align-items: center;
-            justify-content: space-between;
-            padding: 4px 6px;
-        }
-
-        .side-brand {
-            font-weight: 700;
-            font-size: 0.98rem;
-            color: var(--text-main);
-        }
-
-        .icon-btn {
-            width: 34px;
-            height: 34px;
-            border-radius: 9px;
-            border: 1px solid var(--border-soft);
-            background: var(--bg-card);
-            color: var(--text-main);
-            cursor: pointer;
-            font-size: 0.92rem;
-            display: inline-flex;
-            align-items: center;
-            justify-content: center;
-            flex-shrink: 0;
-        }
-
-        .icon-btn:hover {
-            border-color: var(--accent);
-        }
-
-        .history-list {
-            flex: 1;
-            overflow-y: auto;
-            display: flex;
-            flex-direction: column;
-            gap: 6px;
-        }
-
-        .history-item {
-            padding: 8px 10px;
-            border-radius: 10px;
-            background: var(--bg-card);
-            border: 1px solid transparent;
-            color: var(--text-muted);
-            font-size: 0.8rem;
-            cursor: pointer;
-            white-space: nowrap;
-            overflow: hidden;
-            text-overflow: ellipsis;
-            text-align: start;
-        }
-
-        .history-item:hover, .history-item.active {
-            border-color: var(--accent);
-            color: var(--text-main);
-        }
-
-        .side-foot {
-            border-top: 1px solid var(--border-soft);
-            padding-top: 10px;
-            display: flex;
-            flex-direction: column;
-            gap: 6px;
-            font-size: 0.78rem;
-            color: var(--text-muted);
-        }
-
-        .quota-line {
-            display: flex;
-            justify-content: space-between;
-            font-weight: 600;
-            color: var(--text-main);
-        }
-
-        .mini-reset {
-            background: transparent;
-            border: none;
-            color: var(--text-muted);
-            font-size: 0.74rem;
-            cursor: pointer;
-            text-align: start;
-            text-decoration: underline;
-        }
-
-        .main-wrap {
-            flex: 1;
-            min-width: 0;
-            min-height: 100dvh;
-            display: flex;
-            flex-direction: column;
-            background: var(--glow-radial);
-        }
-
-        .topbar {
-            display: flex;
-            justify-content: space-between;
-            align-items: center;
-            padding: clamp(10px, 2vw, 14px) clamp(12px, 3vw, 22px);
-            gap: 10px;
-            flex-wrap: wrap;
-        }
-
-        .mobile-menu-btn {
-            display: none;
-        }
-
-        .mode-switch {
-            display: inline-flex;
-            background: var(--bg-cmd);
-            border: 1px solid var(--border-soft);
-            border-radius: 999px;
-            padding: 3px;
-            gap: 4px;
-        }
-
-        .mode-pill {
-            padding: 6px 14px;
-            border-radius: 999px;
-            border: none;
-            background: transparent;
-            color: var(--text-muted);
-            font-size: clamp(0.8rem, 1.5vw, 0.86rem);
-            font-weight: 600;
-            cursor: pointer;
-        }
-
-        .mode-pill.active {
-            background: var(--accent);
-            color: #ffffff;
-        }
-
-        .settings-btn {
-            padding: 7px 14px;
-            border-radius: 999px;
-            background: var(--bg-cmd);
-            border: 1px solid var(--border-soft);
-            color: var(--text-main);
-            font-size: clamp(0.8rem, 1.5vw, 0.86rem);
-            font-weight: 600;
-            cursor: pointer;
-        }
-
-        .center-stage {
-            flex: 1;
-            width: 100%;
-            max-width: min(840px, 95vw);
-            margin: 0 auto;
-            padding: 8px clamp(10px, 2.5vw, 20px) clamp(14px, 2.5vw, 20px);
-            display: flex;
-            flex-direction: column;
-            justify-content: space-between;
-            gap: clamp(10px, 2vw, 16px);
-        }
-
-        .hero-box {
-            text-align: center;
-            padding: clamp(8px, 2vh, 16px) 8px 6px;
-        }
-
-        .dance-orb-wrap {
-            position: relative;
-            width: clamp(78px, 12vw, 100px);
-            height: clamp(78px, 12vw, 100px);
-            margin: 0 auto 14px;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-        }
-
-        .orb-ring {
-            position: absolute;
-            inset: 4px;
-            border-radius: 50%;
-            border: 2px dashed rgba(96, 165, 250, 0.45);
-            animation: ringSpin 7s linear infinite;
-        }
-
-        .dance-orb {
-            position: relative;
-            width: 76%;
-            height: 76%;
-            border-radius: 50%;
-            background: radial-gradient(circle at 30% 28%, var(--orb-1) 0%, var(--orb-2) 38%, var(--orb-3) 72%, var(--orb-4) 100%);
-            box-shadow: 0 0 36px var(--accent-glow);
-            animation: danceMove 3.2s ease-in-out infinite;
-        }
-
-        @keyframes danceMove {
-            0% { transform: translate(0px, 0px) scale(1) rotate(0deg); border-radius: 50%; }
-            25% { transform: translate(8px, -9px) scale(1.05, 0.96) rotate(8deg); border-radius: 47% 53% 51% 49%; }
-            50% { transform: translate(0px, -4px) scale(0.97, 1.05) rotate(0deg); border-radius: 52% 48% 47% 53%; }
-            75% { transform: translate(-8px, -9px) scale(1.04, 0.97) rotate(-8deg); border-radius: 49% 51% 53% 47%; }
-            100% { transform: translate(0px, 0px) scale(1) rotate(0deg); border-radius: 50%; }
-        }
-
-        @keyframes ringSpin {
-            from { transform: rotate(0deg) scale(0.96); }
-            50% { transform: rotate(180deg) scale(1.05); }
-            to { transform: rotate(360deg) scale(0.96); }
-        }
-
-        .hero-title {
-            font-size: clamp(1.15rem, 2.5vw, 1.55rem);
-            font-weight: 700;
-            line-height: 1.45;
-        }
-
-        .agents-grid {
-            display: grid;
-            grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
-            gap: clamp(8px, 1.5vw, 12px);
-        }
-
-        .agent-card {
-            background: var(--bg-card);
-            border: 1px solid var(--border-soft);
-            border-radius: 14px;
-            padding: 13px 14px;
-            display: flex;
-            align-items: flex-start;
-            gap: 12px;
-            cursor: pointer;
-            text-align: start;
-        }
-
-        .agent-card:hover {
-            border-color: var(--accent);
-        }
-
-        .agent-ico {
-            width: 34px;
-            height: 34px;
-            border-radius: 10px;
-            background: rgba(37, 99, 235, 0.18);
-            color: #60a5fa;
-            display: flex;
-            align-items: center;
-            justify-content: center;
-            font-weight: 700;
-            flex-shrink: 0;
-        }
-
-        .agent-name { font-size: 0.9rem; font-weight: 700; margin-bottom: 3px; }
-        .agent-desc { font-size: 0.78rem; color: var(--text-muted); }
-
-        .stream-box {
-            flex: 1;
-            min-height: 220px;
-            max-height: min(58dvh, 440px);
-            overflow-y: auto;
-            display: none;
-            flex-direction: column;
-            gap: 10px;
-            padding: 12px;
-            border-radius: 16px;
-            background: var(--bg-stream);
-            border: 1px solid var(--border-soft);
-        }
-
-        .stream-box.has-items { display: flex; }
-
-        .msg {
-            max-width: min(88%, 640px);
-            padding: 10px 14px;
-            border-radius: 14px;
-            font-size: clamp(0.88rem, 1.4vw, 0.95rem);
-            line-height: 1.65;
-            white-space: pre-wrap;
-            word-wrap: break-word;
-        }
-
-        .msg.user { align-self: flex-start; background: var(--accent); color: #ffffff; }
-        .msg.bot { align-self: flex-end; background: var(--bg-card); border: 1px solid var(--border-soft); }
-
-        .msg-actions {
-            margin-top: 6px;
-            display: flex;
-            flex-wrap: wrap;
-            gap: 6px;
-            justify-content: flex-end;
-        }
-
-        .copy-btn, .view-btn {
-            background: rgba(37, 99, 235, 0.16);
-            border: 1px solid var(--border-soft);
-            color: var(--text-main);
-            font-size: 0.74rem;
-            font-weight: 600;
-            padding: 3px 9px;
-            border-radius: 7px;
-            cursor: pointer;
-        }
-
-        .msg-img {
-            max-width: 100%;
-            max-height: min(38dvh, 300px);
-            border-radius: 12px;
-            display: block;
-            margin-top: 6px;
-            cursor: pointer;
-        }
-
-        .dl-chip {
-            display: inline-block;
-            padding: 3px 10px;
-            border-radius: 7px;
-            background: #16a34a;
-            color: #ffffff;
-            text-decoration: none;
-            font-size: 0.74rem;
-            font-weight: 600;
-        }
-
-        .typing-wave { display: inline-flex; align-items: center; gap: 5px; height: 20px; }
-        .typing-wave i {
-            display: block; width: 7px; height: 7px; border-radius: 50%; background: #38bdf8;
-            animation: upDown 0.85s infinite ease-in-out;
-        }
-        .typing-wave i:nth-child(2) { animation-delay: 0.15s; }
-        .typing-wave i:nth-child(3) { animation-delay: 0.3s; }
-
-        @keyframes upDown {
-            0%, 100% { transform: translateY(4px); opacity: 0.45; }
-            50% { transform: translateY(-5px); opacity: 1; }
-        }
-
-        .dock-wrap { display: flex; flex-direction: column; gap: 6px; }
-
-        .emoji-bar {
-            display: flex;
-            gap: 6px;
-            overflow-x: auto;
-            padding: 2px;
-        }
-
-        .emoji-btn {
-            border: 1px solid var(--border-soft);
-            background: var(--bg-card);
-            border-radius: 8px;
-            padding: 4px 8px;
-            font-size: 1rem;
-            cursor: pointer;
-            flex-shrink: 0;
-        }
-
-        .cmd-box {
-            background: var(--bg-cmd);
-            border: 1px solid var(--border-soft);
-            border-radius: 16px;
-            padding: 10px 12px;
-            display: flex;
-            align-items: center;
-            gap: 8px;
-        }
-
-        .cmd-box:focus-within { border-color: var(--accent); }
-
-        .cmd-input {
-            flex: 1; min-width: 0; background: transparent; border: none;
-            color: var(--text-main); font-size: clamp(0.9rem, 1.5vw, 0.98rem); outline: none;
-        }
-
-        .go-btn {
-            width: 38px; height: 38px; border-radius: 10px; border: none;
-            background: var(--accent); color: #ffffff; font-weight: 700; cursor: pointer; flex-shrink: 0;
-        }
-
-        .modal-backdrop {
-            position: fixed; inset: 0; background: rgba(0, 0, 0, 0.72);
-            display: none; align-items: center; justify-content: center; padding: 16px; z-index: 300;
-        }
-        .modal-backdrop.open { display: flex; }
-
-        .modal-card {
-            width: 100%; max-width: 360px; background: var(--bg-side);
-            border: 1px solid var(--border-soft); border-radius: 18px; padding: 18px;
-            display: flex; flex-direction: column; gap: 14px;
-        }
-
-        .lightbox-card {
-            width: min(760px, 95vw); max-height: 92dvh; background: var(--bg-side);
-            border: 1px solid var(--border-soft); border-radius: 20px; padding: 16px;
-            display: flex; flex-direction: column; gap: 12px;
-        }
-
-        .lightbox-img {
-            width: 100%; max-height: 68dvh; object-fit: contain;
-            border-radius: 14px; background: rgba(0, 0, 0, 0.35);
-        }
-
-        .modal-head { display: flex; justify-content: space-between; align-items: center; font-weight: 700; }
-        .setting-group { display: flex; flex-direction: column; gap: 6px; }
-        .setting-label { font-size: 0.84rem; color: var(--text-muted); font-weight: 600; }
-        .setting-select {
-            width: 100%; padding: 10px 12px; border-radius: 12px;
-            border: 1px solid var(--border-soft); background: var(--bg-main); color: var(--text-main);
-        }
-
-        @media (max-width: 768px) {
-            .sidebar {
-                position: fixed; top: 0; bottom: 0; inset-inline-start: -245px;
-                z-index: 60; transition: inset-inline-start 0.22s ease;
-            }
-            .sidebar.open { inset-inline-start: 0; }
-            .mobile-menu-btn { display: inline-flex; }
-            .msg { max-width: 92%; }
+            --bg: #f8fafc;
+            --surface: #ffffff;
+            --text: #0f172a;
+            --muted: #64748b;
+            --border: #e2e8f0;
+            --primary: #059669;
+            --primary-hover: #047857;
+            --primary-light: #d1fae5;
+            --danger: #ef4444;
+            --shadow: 0 4px 20px -2px rgba(15, 23, 42, 0.06);
+        }
+        [data-theme="dark"] {
+            --bg: #0f172a;
+            --surface: #1e293b;
+            --text: #f1f5f9;
+            --muted: #94a3b8;
+            --border: #334155;
+            --primary: #10b981;
+            --primary-hover: #059669;
+            --primary-light: rgba(16, 185, 129, 0.15);
+            --shadow: 0 4px 20px -2px rgba(0, 0, 0, 0.35);
+        }
+        * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Cairo', sans-serif; }
+        body { background: var(--bg); color: var(--text); line-height: 1.6; transition: background 0.25s, color 0.25s; }
+        a { text-decoration: none; color: inherit; }
+        .container { max-width: 1180px; margin: 0 auto; padding: 0 18px; }
+        
+        /* Navbar */
+        nav { background: var(--surface); border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 50; }
+        .nav-inner { display: flex; align-items: center; justify-content: space-between; height: 68px; gap: 12px; }
+        .logo { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 1.25rem; color: var(--primary); }
+        .logo i { background: var(--primary-light); padding: 9px; border-radius: 12px; }
+        .nav-links { display: flex; align-items: center; gap: 18px; flex-wrap: wrap; }
+        .nav-links a { font-weight: 600; color: var(--muted); font-size: 0.95rem; transition: 0.2s; }
+        .nav-links a:hover { color: var(--primary); }
+        
+        /* Buttons */
+        .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; padding: 10px 18px; border-radius: 12px; font-weight: 700; font-size: 0.95rem; cursor: pointer; border: none; transition: 0.2s; }
+        .btn-primary { background: var(--primary); color: #fff; }
+        .btn-primary:hover { background: var(--primary-hover); transform: translateY(-1px); }
+        .btn-outline { background: transparent; border: 1px solid var(--border); color: var(--text); }
+        .btn-outline:hover { border-color: var(--primary); color: var(--primary); }
+        .btn-danger { background: var(--danger); color: #fff; }
+        .btn-icon { background: var(--bg); border: 1px solid var(--border); color: var(--text); width: 40px; height: 40px; border-radius: 10px; cursor: pointer; display: grid; place-items: center; }
+
+        /* Hero */
+        .hero { text-align: center; padding: 56px 16px 36px; }
+        .hero h1 { font-size: clamp(1.9rem, 4vw, 3rem); font-weight: 800; margin-bottom: 12px; }
+        .hero h1 span { color: var(--primary); }
+        .hero p { color: var(--muted); max-width: 620px; margin: 0 auto 24px; font-size: 1.05rem; }
+        .search-box { max-width: 480px; margin: 22px auto 0; position: relative; }
+        .search-box input { width: 100%; padding: 14px 46px 14px 18px; border-radius: 14px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 1rem; outline: none; box-shadow: var(--shadow); }
+        .search-box input:focus { border-color: var(--primary); }
+        .search-box i { position: absolute; right: 16px; top: 50%; transform: translateY(-50%); color: var(--muted); }
+
+        /* Cards & Grid */
+        .section-title { font-size: 1.35rem; font-weight: 800; margin: 34px 0 16px; display: flex; align-items: center; gap: 8px; }
+        .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 16px; }
+        .card { background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 20px; box-shadow: var(--shadow); transition: 0.2s; display: flex; flex-direction: column; gap: 10px; }
+        .card:hover { transform: translateY(-3px); border-color: var(--primary); }
+        .card-icon { width: 46px; height: 46px; border-radius: 12px; background: var(--primary-light); color: var(--primary); display: grid; place-items: center; font-size: 1.2rem; }
+        .card h3 { font-size: 1.05rem; font-weight: 700; }
+        .card p { font-size: 0.88rem; color: var(--muted); }
+
+        /* Forms & Upload */
+        .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 18px; padding: 26px; box-shadow: var(--shadow); max-width: 680px; margin: 28px auto; }
+        .dropzone { border: 2px dashed var(--primary); background: var(--primary-light); border-radius: 16px; padding: 36px 20px; text-align: center; cursor: pointer; transition: 0.2s; }
+        .dropzone:hover { opacity: 0.9; }
+        .form-group { margin-bottom: 16px; }
+        .form-group label { display: block; font-weight: 700; margin-bottom: 6px; font-size: 0.92rem; }
+        .form-control { width: 100%; padding: 11px 14px; border-radius: 10px; border: 1px solid var(--border); background: var(--bg); color: var(--text); font-size: 0.95rem; outline: none; }
+        .form-control:focus { border-color: var(--primary); }
+
+        /* Alerts */
+        .alert { padding: 12px 16px; border-radius: 12px; margin: 14px 0; font-weight: 600; font-size: 0.92rem; }
+        .alert-success { background: #d1fae5; color: #065f46; }
+        .alert-danger { background: #fee2e2; color: #991b1b; }
+        .alert-warning { background: #fef3c7; color: #92400e; }
+
+        /* Table */
+        .table-wrap { overflow-x: auto; }
+        table { width: 100%; border-collapse: collapse; margin-top: 12px; }
+        th, td { padding: 12px; text-align: right; border-bottom: 1px solid var(--border); font-size: 0.9rem; }
+        th { color: var(--muted); font-weight: 700; }
+
+        /* Footer */
+        footer { margin-top: 60px; padding: 30px 18px; border-top: 1px solid var(--border); background: var(--surface); text-align: center; color: var(--muted); font-size: 0.9rem; }
+        .footer-links { display: flex; justify-content: center; gap: 18px; flex-wrap: wrap; margin-bottom: 12px; }
+        
+        /* Mobile */
+        @media (max-width: 720px) {
+            .nav-links .hide-sm { display: none; }
+            .hero { padding: 36px 10px 24px; }
         }
     </style>
 </head>
 <body>
-    <section class="splash-screen" id="splashScreen">
-        <div class="splash-bg"></div>
-        <div class="splash-card">
-            <span class="splash-badge" id="splashBadge">ذكاء اصطناعي مفتوح المصدر</span>
-            <h1 class="splash-company">{{ company_name }}</h1>
-            <p class="splash-desc" id="splashDesc">
-                شركة ذكاء اصطناعي مفتوحة المصدر تقدم أدوات ذكية وسريعة للمحادثة والكتابة وتوليد الصور.
-            </p>
-            <div class="splash-actions">
-                <button type="button" class="enter-btn" id="btnStartHoppy" onclick="enterApp()">ابدأ الدردشة مع هوبي</button>
-                <button type="button" class="lang-switch-btn" id="btnSplashLang" onclick="toggleSplashLang()">English</button>
-            </div>
-        </div>
-    </section>
-
-    <aside class="sidebar" id="sidebar">
-        <div class="side-top">
-            <span class="side-brand">Hoppy</span>
-            <button type="button" class="icon-btn" onclick="newChat()" title="New">+</button>
-        </div>
-        <div class="history-list" id="historyList"></div>
-        <div class="side-foot">
-            <div class="quota-line">
-                <span id="lblImagesLeft">الصور المتبقية</span>
-                <span id="quotaText">2 / 2</span>
-            </div>
-            <button type="button" class="mini-reset" id="btnResetQuota" onclick="resetQuota()">إعادة ضبط (2)</button>
-        </div>
-    </aside>
-
-    <div class="main-wrap">
-        <div class="topbar">
-            <div style="display:flex;align-items:center;gap:8px;">
-                <button type="button" class="icon-btn mobile-menu-btn" onclick="toggleSidebar()">☰</button>
-                <div class="mode-switch">
-                    <button type="button" class="mode-pill active" id="pillChat" onclick="setMode('chat')">محادثة</button>
-                    <button type="button" class="mode-pill" id="pillImg" onclick="setMode('image')">توليد صور</button>
-                </div>
-            </div>
-            <button type="button" class="settings-btn" id="btnSettings" onclick="openSettings()">⚙ الإعدادات</button>
-        </div>
-
-        <div class="center-stage">
-            <div class="hero-box" id="heroBox">
-                <div class="dance-orb-wrap">
-                    <div class="orb-ring"></div>
-                    <div class="dance-orb"></div>
-                </div>
-                <h1 class="hero-title" id="heroTitle">أنا مساعدك الذكي Hoppy، كيف أساعدك اليوم؟</h1>
-            </div>
-
-            <div class="stream-box" id="streamBox"></div>
-
-            <div class="agents-grid" id="agentsGrid">
-                <button type="button" class="agent-card" onclick="useCard('chat', 'c1')">
-                    <span class="agent-ico">▶</span>
-                    <div>
-                        <div class="agent-name" id="c1Title">كاتب المحتوى</div>
-                        <div class="agent-desc" id="c1Desc">أفكار وسكريبتات مرتبة وسريعة.</div>
-                    </div>
-                </button>
-                <button type="button" class="agent-card" onclick="useCard('chat', 'c2')">
-                    <span class="agent-ico">✉</span>
-                    <div>
-                        <div class="agent-name" id="c2Title">صياغة الرسائل</div>
-                        <div class="agent-desc" id="c2Desc">رسائل واضحة ومرتبة لأي غرض.</div>
-                    </div>
-                </button>
-                <button type="button" class="agent-card" onclick="useCard('chat', 'c3')">
-                    <span class="agent-ico">◎</span>
-                    <div>
-                        <div class="agent-name" id="c3Title">تحليل وتلخيص</div>
-                        <div class="agent-desc" id="c3Desc">تلخيص النقاط والأفكار بوضوح.</div>
-                    </div>
-                </button>
-                <button type="button" class="agent-card" onclick="useCard('image', 'c4')">
-                    <span class="agent-ico">✦</span>
-                    <div>
-                        <div class="agent-name" id="c4Title">توليد الصور</div>
-                        <div class="agent-desc" id="c4Desc">إنشاء صور عالية الجودة بوضوح.</div>
-                    </div>
+    <nav>
+        <div class="container nav-inner">
+            <a href="{{ url_for('index') }}" class="logo">
+                <i class="fa-solid fa-file-lines"></i>
+                <span>وَرَقة | WARAQA</span>
+            </a>
+            <div class="nav-links">
+                <a href="{{ url_for('index') }}#tools" class="hide-sm">الأدوات</a>
+                <a href="{{ url_for('pricing') }}" class="hide-sm">الأسعار</a>
+                {% if session.get('user_id') %}
+                    <a href="{{ url_for('dashboard') }}">لوحة التحكم</a>
+                    <a href="{{ url_for('logout') }}" class="btn btn-outline" style="padding:7px 14px;">خروج</a>
+                {% else %}
+                    <a href="{{ url_for('login') }}" class="btn btn-primary" style="padding:7px 14px;">تسجيل الدخول</a>
+                {% endif %}
+                <button class="btn-icon" onclick="toggleTheme()" title="الوضع الليلي/النهاري">
+                    <i class="fa-solid fa-moon" id="themeIcon"></i>
                 </button>
             </div>
-
-            <div class="dock-wrap">
-                <div class="emoji-bar">
-                    <button type="button" class="emoji-btn" onclick="insertEmoji('😊')">😊</button>
-                    <button type="button" class="emoji-btn" onclick="insertEmoji('😂')">😂</button>
-                    <button type="button" class="emoji-btn" onclick="insertEmoji('🔥')">🔥</button>
-                    <button type="button" class="emoji-btn" onclick="insertEmoji('💡')">💡</button>
-                    <button type="button" class="emoji-btn" onclick="insertEmoji('👍')">👍</button>
-                    <button type="button" class="emoji-btn" onclick="insertEmoji('❤️')">❤️</button>
-                    <button type="button" class="emoji-btn" onclick="insertEmoji('🤔')">🤔</button>
-                    <button type="button" class="emoji-btn" onclick="insertEmoji('✨')">✨</button>
-                    <button type="button" class="emoji-btn" onclick="insertEmoji('🚀')">🚀</button>
-                </div>
-
-                <div class="cmd-box">
-                    <input type="text" class="cmd-input" id="cmdInput" placeholder="اكتب رسالتك هنا..." onkeydown="if(event.key==='Enter') runSubmit()">
-                    <button type="button" class="go-btn" id="goBtn" onclick="runSubmit()">➤</button>
-                </div>
-            </div>
         </div>
+    </nav>
+
+    <div class="container">
+        {% with messages = get_flashed_messages(with_categories=true) %}
+            {% if messages %}
+                {% for cat, msg in messages %}
+                    <div class="alert alert-{{ cat }}">{{ msg }}</div>
+                {% endfor %}
+            {% endif %}
+        {% endwith %}
+
+        {{ content | safe }}
     </div>
 
-    <!-- نافذة عرض الصورة -->
-    <div class="modal-backdrop" id="lightboxModal" onclick="if(event.target===this) closeLightbox()">
-        <div class="lightbox-card">
-            <div class="modal-head">
-                <span id="lightboxTitle">عرض الصورة</span>
-                <button type="button" class="icon-btn" onclick="closeLightbox()">✕</button>
-            </div>
-            <img class="lightbox-img" id="lightboxImg" alt="generated">
-            <div style="display:flex;justify-content:flex-end;">
-                <a class="dl-chip" id="lightboxDownload" download="hoppy-image.jpg">تحميل الصورة</a>
-            </div>
+    <footer>
+        <div class="footer-links">
+            <a href="{{ url_for('about') }}">من نحن</a>
+            <a href="{{ url_for('faq') }}">الأسئلة الشائعة</a>
+            <a href="{{ url_for('privacy') }}">سياسة الخصوصية</a>
+            <a href="{{ url_for('terms') }}">شروط الاستخدام</a>
         </div>
-    </div>
-
-    <!-- الإعدادات -->
-    <div class="modal-backdrop" id="settingsModal" onclick="if(event.target===this) closeSettings()">
-        <div class="modal-card">
-            <div class="modal-head">
-                <span id="settingsTitle">الإعدادات</span>
-                <button type="button" class="icon-btn" onclick="closeSettings()">✕</button>
-            </div>
-            <div class="setting-group">
-                <label class="setting-label" for="langSelect" id="lblLang">اللغة</label>
-                <select class="setting-select" id="langSelect" onchange="applyLang(this.value)">
-                    <option value="ar">العربية</option>
-                    <option value="en">English</option>
-                </select>
-            </div>
-            <div class="setting-group">
-                <label class="setting-label" for="themeSelect" id="lblTheme">الوضع</label>
-                <select class="setting-select" id="themeSelect" onchange="applyTheme(this.value)">
-                    <option value="blue" id="optBlue">أزرق عميق</option>
-                    <option value="dark" id="optDark">داكن</option>
-                    <option value="light" id="optLight">فاتح</option>
-                </select>
-            </div>
-        </div>
-    </div>
+        <p>© 2026 وَرَقة | WARAQA — كل مستنداتك، بمكان واحد.</p>
+    </footer>
 
     <script>
-        const MAX_IMAGES = {{ image_limit }};
-        let remainingImages = {{ remaining_images }};
-        let currentMode = "chat";
-        let currentLang = localStorage.getItem("hoppy_lang") || "ar";
-        let currentTheme = localStorage.getItem("hoppy_theme") || "blue";
-        let sessions = JSON.parse(localStorage.getItem("hoppy_sessions_v2") || "[]");
-        let activeSessionId = null;
-
-        const I18N = {
-            ar: {
-                dir: "rtl", splashBadge: "ذكاء اصطناعي مفتوح المصدر",
-                splashDesc: "شركة ذكاء اصطناعي مفتوحة المصدر تقدم أدوات ذكية وسريعة للمحادثة والكتابة وتوليد الصور.",
-                btnStartHoppy: "ابدأ الدردشة مع هوبي", btnSplashLang: "English",
-                pillChat: "محادثة", pillImg: "توليد صور", btnSettings: "⚙ الإعدادات",
-                heroTitle: "أنا مساعدك الذكي Hoppy، كيف أساعدك اليوم؟",
-                c1Title: "كاتب المحتوى", c1Desc: "أفكار وسكريبتات مرتبة وسريعة.", c1Prompt: "اكتب لي فكرة وسكريبت جذاب لمحتوى قصير ومرتب.",
-                c2Title: "صياغة الرسائل", c2Desc: "رسائل واضحة ومرتبة لأي غرض.", c2Prompt: "اكتب لي رسالة واضحة ومختصرة بلغة مرتبة.",
-                c3Title: "تحليل وتلخيص", c3Desc: "تلخيص النقاط والأفكار بوضوح.", c3Prompt: "لخص لي هذا الموضوع بنقاط واضحة ومرتبة.",
-                c4Title: "توليد الصور", c4Desc: "إنشاء صور عالية الجودة بوضوح.", c4Prompt: "تصميم حديث وبسيط بخلفية زرقاء داكنة وإضاءة ناعمة",
-                phChat: "اكتب رسالتك هنا...", phImg: "اكتب وصف الصورة هنا...",
-                lblImagesLeft: "الصور المتبقية", btnResetQuota: "إعادة ضبط (2)",
-                newChatTitle: "محادثة جديدة", copy: "نسخ", copied: "تم النسخ",
-                viewModal: "عرض في نافذة", lightboxTitle: "عرض الصورة", download: "تحميل الصورة",
-                limitReached: "لقد وصلت إلى الحد المسموح لتوليد الصور (2).",
-                settingsTitle: "الإعدادات", lblLang: "اللغة", lblTheme: "الوضع",
-                optBlue: "أزرق عميق", optDark: "داكن", optLight: "فاتح"
-            },
-            en: {
-                dir: "ltr", splashBadge: "Open Source AI",
-                splashDesc: "An open-source AI company delivering fast, smart tools for chat, writing, and image generation.",
-                btnStartHoppy: "Start Chatting with Hoppy", btnSplashLang: "العربية",
-                pillChat: "Chat", pillImg: "Image Gen", btnSettings: "⚙ Settings",
-                heroTitle: "I'm Your AI Assistant Hoppy, How Can I Assist You Today?",
-                c1Title: "Content Writer", c1Desc: "Clean, fast ideas and short scripts.", c1Prompt: "Write a clean and engaging idea and short script.",
-                c2Title: "Message Drafting", c2Desc: "Clear, structured messages for any need.", c2Prompt: "Draft a clear and concise message in clean language.",
-                c3Title: "Analyze & Summarize", c3Desc: "Summarize key points with clarity.", c3Prompt: "Summarize this topic into clear bullet points.",
-                c4Title: "Image Generation", c4Desc: "Create clean, high-quality visuals.", c4Prompt: "Modern minimal design on a deep blue background with soft light",
-                phChat: "Type your message here...", phImg: "Describe the image you want to generate...",
-                lblImagesLeft: "Images Left", btnResetQuota: "Reset Limit (2)",
-                newChatTitle: "New Chat", copy: "Copy", copied: "Copied",
-                viewModal: "View in Modal", lightboxTitle: "Image Preview", download: "Download Image",
-                limitReached: "You have reached the image generation limit (2).",
-                settingsTitle: "Settings", lblLang: "Language", lblTheme: "Theme",
-                optBlue: "Deep Blue", optDark: "Dark", optLight: "Light"
-            }
-        };
-
-        function enterApp() { document.getElementById("splashScreen").classList.add("hidden"); }
-        function toggleSplashLang() { applyLang(currentLang === "ar" ? "en" : "ar"); }
-        function applyTheme(theme) {
-            currentTheme = theme;
-            document.documentElement.setAttribute("data-theme", theme);
-            document.getElementById("themeSelect").value = theme;
-            localStorage.setItem("hoppy_theme", theme);
+        function toggleTheme() {
+            const html = document.documentElement;
+            const isDark = html.getAttribute('data-theme') === 'dark';
+            const next = isDark ? 'light' : 'dark';
+            html.setAttribute('data-theme', next);
+            localStorage.setItem('waraqa_theme', next);
+            document.getElementById('themeIcon').className = next === 'dark' ? 'fa-solid fa-sun' : 'fa-solid fa-moon';
         }
+        (function() {
+            const saved = localStorage.getItem('waraqa_theme') || 'light';
+            document.documentElement.setAttribute('data-theme', saved);
+            const icon = document.getElementById('themeIcon');
+            if (icon) icon.className = saved === 'dark' ? 'fa-solid fa-sun' : 'fa-solid fa-moon';
+        })();
 
-        function applyLang(lang) {
-            currentLang = lang;
-            const t = I18N[lang] || I18N.ar;
-            document.documentElement.lang = lang;
-            document.documentElement.dir = t.dir;
-            document.getElementById("langSelect").value = lang;
-            localStorage.setItem("hoppy_lang", lang);
-
-            ["splashBadge","splashDesc","btnStartHoppy","btnSplashLang","pillChat","pillImg","btnSettings",
-             "heroTitle","c1Title","c1Desc","c2Title","c2Desc","c3Title","c3Desc","c4Title","c4Desc",
-             "lblImagesLeft","btnResetQuota","lightboxTitle","download","settingsTitle","lblLang","lblTheme",
-             "optBlue","optDark","optLight"].forEach(id => {
-                const el = document.getElementById(id);
-                if (el && t[id]) el.textContent = t[id];
-            });
-            setMode(currentMode);
-            renderStream();
-        }
-
-        function openSettings() { document.getElementById("settingsModal").classList.add("open"); }
-        function closeSettings() { document.getElementById("settingsModal").classList.remove("open"); }
-
-        function openLightbox(src) {
-            document.getElementById("lightboxImg").src = src;
-            document.getElementById("lightboxDownload").href = src;
-            document.getElementById("lightboxModal").classList.add("open");
-        }
-        function closeLightbox() { document.getElementById("lightboxModal").classList.remove("open"); }
-
-        function insertEmoji(emoji) {
-            const inp = document.getElementById("cmdInput");
-            const start = inp.selectionStart ?? inp.value.length;
-            const end = inp.selectionEnd ?? inp.value.length;
-            inp.value = inp.value.slice(0, start) + emoji + inp.value.slice(end);
-            inp.focus();
-            inp.setSelectionRange(start + emoji.length, start + emoji.length);
-        }
-
-        function saveSessions() {
-            localStorage.setItem("hoppy_sessions_v2", JSON.stringify(sessions.slice(0, 15)));
-            renderHistory();
-        }
-
-        function createSession(title = "") {
-            const t = I18N[currentLang] || I18N.ar;
-            const id = String(Date.now()) + "_" + Math.random().toString(36).slice(2, 6);
-            const s = {
-                id, title: title || t.newChatTitle,
-                messages: [{ role: "system", content: "You are Hoppy, a fast, clean, and helpful AI assistant. Reply clearly in the user's language." }],
-                uiItems: []
-            };
-            sessions.unshift(s);
-            activeSessionId = id;
-            saveSessions();
-            return s;
-        }
-
-        function getActiveSession() {
-            let s = sessions.find(x => x.id === activeSessionId);
-            if (!s) { s = sessions[0] || createSession(); activeSessionId = s.id; }
-            return s;
-        }
-
-        function renderHistory() {
-            const list = document.getElementById("historyList");
-            list.innerHTML = "";
-            sessions.forEach(s => {
-                const btn = document.createElement("button");
-                btn.type = "button";
-                btn.className = "history-item" + (s.id === activeSessionId ? " active" : "");
-                btn.textContent = s.title;
-                btn.onclick = () => {
-                    activeSessionId = s.id;
-                    renderHistory();
-                    renderStream();
-                    document.getElementById("sidebar").classList.remove("open");
-                };
-                list.appendChild(btn);
+        function filterTools() {
+            const q = document.getElementById('toolSearch').value.toLowerCase();
+            document.querySelectorAll('.tool-card').forEach(card => {
+                card.style.display = card.innerText.toLowerCase().includes(q) ? 'flex' : 'none';
             });
         }
-
-        function renderStream() {
-            const t = I18N[currentLang] || I18N.ar;
-            const s = getActiveSession();
-            const box = document.getElementById("streamBox");
-            const hero = document.getElementById("heroBox");
-            const grid = document.getElementById("agentsGrid");
-
-            box.innerHTML = "";
-            if (!s.uiItems.length) {
-                box.classList.remove("has-items");
-                hero.style.display = "block";
-                grid.style.display = "grid";
-                return;
-            }
-            hero.style.display = "none";
-            grid.style.display = "none";
-            box.classList.add("has-items");
-
-            s.uiItems.forEach(item => {
-                const div = document.createElement("div");
-                div.className = "msg " + (item.role === "user" ? "user" : "bot");
-
-                if (item.text) {
-                    const span = document.createElement("span");
-                    span.textContent = item.text;
-                    div.appendChild(span);
-                }
-
-                if (item.image) {
-                    const img = document.createElement("img");
-                    img.className = "msg-img";
-                    img.src = item.image;
-                    img.onclick = () => openLightbox(item.image);
-                    div.appendChild(img);
-
-                    const bar = document.createElement("div");
-                    bar.className = "msg-actions";
-
-                    const viewBtn = document.createElement("button");
-                    viewBtn.type = "button";
-                    viewBtn.className = "view-btn";
-                    viewBtn.textContent = t.viewModal;
-                    viewBtn.onclick = () => openLightbox(item.image);
-                    bar.appendChild(viewBtn);
-
-                    const dl = document.createElement("a");
-                    dl.className = "dl-chip";
-                    dl.href = item.image;
-                    dl.download = "hoppy-image.jpg";
-                    dl.textContent = t.download;
-                    bar.appendChild(dl);
-                    div.appendChild(bar);
-                } else if (item.role === "bot" && item.text) {
-                    const bar = document.createElement("div");
-                    bar.className = "msg-actions";
-                    const copyBtn = document.createElement("button");
-                    copyBtn.type = "button";
-                    copyBtn.className = "copy-btn";
-                    copyBtn.textContent = t.copy;
-                    copyBtn.onclick = () => {
-                        if (navigator.clipboard && navigator.clipboard.writeText) {
-                            navigator.clipboard.writeText(item.text).catch(() => {});
-                        }
-                        copyBtn.textContent = t.copied;
-                        setTimeout(() => { copyBtn.textContent = t.copy; }, 1300);
-                    };
-                    bar.appendChild(copyBtn);
-                    div.appendChild(bar);
-                }
-                box.appendChild(div);
-            });
-            box.scrollTop = box.scrollHeight;
-        }
-
-        function addTypingBubble() {
-            const box = document.getElementById("streamBox");
-            document.getElementById("heroBox").style.display = "none";
-            document.getElementById("agentsGrid").style.display = "none";
-            box.classList.add("has-items");
-            const div = document.createElement("div");
-            div.className = "msg bot";
-            div.innerHTML = '<span class="typing-wave"><i></i><i></i><i></i></span>';
-            box.appendChild(div);
-            box.scrollTop = box.scrollHeight;
-            return div;
-        }
-
-        function newChat() { createSession(); renderStream(); document.getElementById("sidebar").classList.remove("open"); }
-        function toggleSidebar() { document.getElementById("sidebar").classList.toggle("open"); }
-        function setMode(mode) {
-            const t = I18N[currentLang] || I18N.ar;
-            currentMode = mode;
-            document.getElementById("pillChat").classList.toggle("active", mode === "chat");
-            document.getElementById("pillImg").classList.toggle("active", mode === "image");
-            document.getElementById("cmdInput").placeholder = mode === "image" ? t.phImg : t.phChat;
-        }
-        function useCard(mode, key) {
-            const t = I18N[currentLang] || I18N.ar;
-            setMode(mode);
-            const inp = document.getElementById("cmdInput");
-            inp.value = t[key + "Prompt"] || "";
-            inp.focus();
-        }
-        function refreshQuota() { document.getElementById("quotaText").textContent = `${remainingImages} / ${MAX_IMAGES}`; }
-
-        async function runSubmit() {
-            const t = I18N[currentLang] || I18N.ar;
-            const inp = document.getElementById("cmdInput");
-            const goBtn = document.getElementById("goBtn");
-            const text = inp.value.trim();
-            if (!text) return;
-
-            const s = getActiveSession();
-            if (s.title === I18N.ar.newChatTitle || s.title === I18N.en.newChatTitle) s.title = text.slice(0, 28);
-            inp.value = "";
-
-            s.uiItems.push({ role: "user", text });
-            if (currentMode === "chat") s.messages.push({ role: "user", content: text });
-            saveSessions();
-            renderStream();
-
-            const loaderBubble = addTypingBubble();
-            goBtn.disabled = true;
-
-            try {
-                if (currentMode === "image") {
-                    if (remainingImages <= 0) {
-                        s.uiItems.push({ role: "bot", text: t.limitReached });
-                        saveSessions();
-                        return;
-                    }
-                    const res = await fetch("/generate", {
-                        method: "POST", headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ prompt: text })
-                    });
-                    const data = await res.json();
-                    if (typeof data.remaining_images === "number") { remainingImages = data.remaining_images; refreshQuota(); }
-                    if (!res.ok || !data.image) s.uiItems.push({ role: "bot", text: data.error || "Error" });
-                    else s.uiItems.push({ role: "bot", image: "data:image/jpeg;base64," + data.image });
-                } else {
-                    const res = await fetch("/chat", {
-                        method: "POST", headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ messages: s.messages.slice(-12) })
-                    });
-                    const data = await res.json();
-                    if (!res.ok || !data.reply) { s.messages.pop(); s.uiItems.push({ role: "bot", text: data.error || "Error" }); }
-                    else { s.messages.push({ role: "assistant", content: data.reply }); s.uiItems.push({ role: "bot", text: data.reply }); }
-                }
-                saveSessions();
-                renderStream();
-            } catch (e) {
-                s.uiItems.push({ role: "bot", text: "Connection error" });
-                saveSessions();
-                renderStream();
-            } finally {
-                if (loaderBubble && loaderBubble.parentNode) loaderBubble.parentNode.removeChild(loaderBubble);
-                goBtn.disabled = false;
-                if (window.innerWidth > 768) inp.focus();
-            }
-        }
-
-        async function resetQuota() {
-            try {
-                const res = await fetch("/reset-image-quota", { method: "POST" });
-                const data = await res.json();
-                if (typeof data.remaining_images === "number") { remainingImages = data.remaining_images; refreshQuota(); }
-            } catch (e) {}
-        }
-
-        if (!sessions.length) createSession();
-        else activeSessionId = sessions[0].id;
-        applyTheme(currentTheme);
-        applyLang(currentLang);
-        renderHistory();
-        refreshQuota();
     </script>
 </body>
 </html>
-"""
+'''
 
+def render_page(title, content_html):
+    return render_template_string(BASE_HTML, title=title, content=content_html)
 
-@app.route("/")
-def home():
-    ip_addr = get_client_ip()
-    remaining = max(0, IMAGE_LIMIT - image_usage_by_ip[ip_addr])
-    return render_template_string(HTML_PAGE, app_name=APP_NAME, company_name=COMPANY_NAME, image_limit=IMAGE_LIMIT, remaining_images=remaining)
+# ================== المسارات الرئيسية ==================
+@app.route('/')
+def index():
+    cats = [
+        ('organize', 'أدوات تنظيم PDF', 'fa-folder-tree'),
+        ('optimize', 'الضغط والتحسين', 'fa-gauge-high'),
+        ('edit', 'التعديل والحماية', 'fa-shield-halved'),
+        ('convert', 'تحويل الملفات', 'fa-right-left'),
+        ('ai', 'الأدوات الذكية', 'fa-wand-magic-sparkles'),
+    ]
+    tools_html = ""
+    for cat_key, cat_name, cat_icon in cats:
+        items = [t for t in TOOLS if t['cat'] == cat_key]
+        if not items: continue
+        tools_html += f'<h2 class="section-title"><i class="fa-solid {cat_icon}" style="color:var(--primary)"></i> {cat_name}</h2><div class="grid">'
+        for t in items:
+            tools_html += f'''
+            <a href="{url_for('tool_view', slug=t['slug'])}" class="card tool-card">
+                <div class="card-icon"><i class="fa-solid {t['icon']}"></i></div>
+                <h3>{t['title']}</h3>
+                <p>{t['desc']}</p>
+            </a>
+            '''
+        tools_html += '</div>'
 
+    content = f'''
+    <section class="hero">
+        <h1>كل ما تحتاجه لإدارة <span>مستنداتك.</span></h1>
+        <p>منصة وَرَقة | WARAQA تمنحك أدوات سريعة وآمنة لدمج، تقسيم، ضغط، تعديل وتحويل ملفات PDF مباشرة من جهازك.</p>
+        <a href="#tools" class="btn btn-primary"><i class="fa-solid fa-rocket"></i> ابدأ الآن مجاناً</a>
+        <div class="search-box">
+            <i class="fa-solid fa-magnifying-glass"></i>
+            <input type="text" id="toolSearch" onkeyup="filterTools()" placeholder="ابحث عن أداة (دمج، ضغط، صور، حماية...)">
+        </div>
+    </section>
 
-@app.route("/chat", methods=["POST"])
-def chat():
-    ip_addr = get_client_ip()
-    if is_rate_limited(ip_addr):
-        return jsonify({"error": "تم الوصول للحد المسموح حالياً، حاول لاحقاً."}), 429
+    <section id="tools">
+        {tools_html}
+    </section>
+    '''
+    return render_page('الرئيسية', content)
 
-    body = request.get_json(silent=True) or {}
-    msgs = body.get("messages") or []
-    last_user_msg = ""
-    for m in reversed(msgs):
-        if isinstance(m, dict) and m.get("role") == "user":
-            last_user_msg = (m.get("content") or "").strip()
-            break
+# ================== معالجة الأدوات ==================
+@app.route('/tool/<slug>', methods=['GET', 'POST'])
+def tool_view(slug):
+    tool = TOOLS_MAP.get(slug)
+    if not tool:
+        abort(404)
 
-    if not last_user_msg:
-        return jsonify({"error": "اكتب رسالتك أولاً."}), 400
-    if is_inappropriate_prompt(last_user_msg):
-        return jsonify({"error": REFUSAL_MESSAGE}), 400
-
-    headers = {"Authorization": f"Bearer {API_TOKEN.strip()}", "Content-Type": "application/json"}
-    for model_name in CHAT_MODELS:
-        url = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID.strip()}/ai/run/{model_name}"
+    if request.method == 'POST':
         try:
-            resp = requests.post(url, headers=headers, json={"messages": msgs}, timeout=60)
-            if resp.status_code == 200:
-                reply = extract_chat_reply(resp.json())
-                if reply:
-                    return jsonify({"reply": reply})
-        except Exception:
-            continue
-    return jsonify({"error": "تعذر الحصول على رد من Hoppy حالياً."}), 500
+            return process_tool(slug, tool)
+        except Exception as e:
+            flash(f'حدث خطأ أثناء المعالجة: {str(e)}', 'danger')
+            return redirect(url_for('tool_view', slug=slug))
 
+    # حقول إعدادات إضافية حسب الأداة
+    extra_fields = ''
+    multi_file = slug in ('merge', 'img-to-pdf')
+    accept_attr = 'image/*' if slug == 'img-to-pdf' else '.pdf'
 
-@app.route("/generate", methods=["POST"])
-def generate():
-    ip_addr = get_client_ip()
-    if is_rate_limited(ip_addr):
-        return jsonify({"error": "تم الوصول للحد المسموح حالياً، حاول لاحقاً.", "remaining_images": max(0, IMAGE_LIMIT - image_usage_by_ip[ip_addr])}), 429
-    if image_usage_by_ip[ip_addr] >= IMAGE_LIMIT:
-        return jsonify({"error": f"لقد وصلت إلى الحد المسموح لتوليد الصور ({IMAGE_LIMIT}).", "remaining_images": 0}), 429
+    if slug in ('extract', 'delete'):
+        extra_fields = '''
+        <div class="form-group">
+            <label>أرقام الصفحات (مثال: 1,3-5)</label>
+            <input type="text" name="pages" class="form-control" placeholder="1,2,4-6" required>
+        </div>'''
+    elif slug == 'rotate':
+        extra_fields = '''
+        <div class="form-group">
+            <label>زاوية التدوير</label>
+            <select name="angle" class="form-control">
+                <option value="90">90 درجة (يمين)</option>
+                <option value="180">180 درجة</option>
+                <option value="270">270 درجة (يسار)</option>
+            </select>
+        </div>'''
+    elif slug == 'duplicate':
+        extra_fields = '''
+        <div class="form-group">
+            <label>رقم الصفحة المراد تكرارها</label>
+            <input type="number" name="page_num" class="form-control" value="1" min="1" required>
+        </div>
+        <div class="form-group">
+            <label>عدد مرات التكرار</label>
+            <input type="number" name="copies" class="form-control" value="2" min="1" max="20" required>
+        </div>'''
+    elif slug == 'watermark':
+        extra_fields = '''
+        <div class="form-group">
+            <label>نص العلامة المائية</label>
+            <input type="text" name="watermark_text" class="form-control" placeholder="سري - WARAQA" required>
+        </div>'''
+    elif slug in ('protect', 'unlock'):
+        extra_fields = '''
+        <div class="form-group">
+            <label>كلمة المرور</label>
+            <input type="password" name="password" class="form-control" placeholder="أدخل كلمة المرور" required>
+        </div>'''
+    elif slug == 'text-to-pdf':
+        extra_fields = '''
+        <div class="form-group">
+            <label>اكتب النص هنا</label>
+            <textarea name="raw_text" class="form-control" rows="8" placeholder="اكتب محتوى المستند..." required></textarea>
+        </div>'''
 
-    body = request.get_json(silent=True) or {}
-    prompt = (body.get("prompt") or "").strip()
-    if not prompt:
-        return jsonify({"error": "اكتب وصف الصورة أولاً.", "remaining_images": max(0, IMAGE_LIMIT - image_usage_by_ip[ip_addr])}), 400
-    if is_inappropriate_prompt(prompt):
-        return jsonify({"error": REFUSAL_MESSAGE, "remaining_images": max(0, IMAGE_LIMIT - image_usage_by_ip[ip_addr])}), 400
+    upload_block = '' if slug == 'text-to-pdf' else f'''
+    <div class="dropzone" onclick="document.getElementById('fileInput').click()">
+        <i class="fa-solid fa-cloud-arrow-up" style="font-size:2.4rem;color:var(--primary);margin-bottom:8px;"></i>
+        <p style="font-weight:700;">اضغط لاختيار {"ملفات" if multi_file else "ملف"}</p>
+        <p style="font-size:0.85rem;color:var(--muted);" id="fileList">الحد الأقصى 30 ميجابايت</p>
+        <input type="file" id="fileInput" name="files" accept="{accept_attr}" {"multiple" if multi_file else ""} required style="display:none"
+               onchange="document.getElementById('fileList').innerText = Array.from(this.files).map(f => f.name).join(' ، ')">
+    </div>'''
 
-    url = f"https://api.cloudflare.com/client/v4/accounts/{ACCOUNT_ID.strip()}/ai/run/{IMAGE_MODEL}"
-    headers = {"Authorization": f"Bearer {API_TOKEN.strip()}", "Content-Type": "application/json"}
-    try:
-        resp = requests.post(url, headers=headers, json={"prompt": prompt}, timeout=60)
-        if resp.status_code != 200:
-            return jsonify({"error": f"تعذر التوليد ({resp.status_code}).", "remaining_images": max(0, IMAGE_LIMIT - image_usage_by_ip[ip_addr])}), resp.status_code
-        img_b64 = extract_base64_image(resp)
-        if not img_b64:
-            return jsonify({"error": "لم يتم استلام صورة من الخادم.", "remaining_images": max(0, IMAGE_LIMIT - image_usage_by_ip[ip_addr])}), 500
-        image_usage_by_ip[ip_addr] += 1
-        return jsonify({"image": img_b64, "remaining_images": max(0, IMAGE_LIMIT - image_usage_by_ip[ip_addr])})
-    except Exception:
-        return jsonify({"error": "حدث خطأ أثناء الاتصال.", "remaining_images": max(0, IMAGE_LIMIT - image_usage_by_ip[ip_addr])}), 500
+    content = f'''
+    <div class="panel">
+        <div style="display:flex;align-items:center;gap:12px;margin-bottom:18px;">
+            <div class="card-icon"><i class="fa-solid {tool['icon']}"></i></div>
+            <div>
+                <h1 style="font-size:1.4rem;">{tool['title']}</h1>
+                <p style="color:var(--muted);font-size:0.9rem;">{tool['desc']}</p>
+            </div>
+        </div>
+        <form method="POST" enctype="multipart/form-data">
+            {upload_block}
+            <div style="margin-top:16px;">{extra_fields}</div>
+            <button type="submit" class="btn btn-primary" style="width:100%;margin-top:14px;padding:13px;">
+                <i class="fa-solid fa-gears"></i> تنفيذ العملية الآن
+            </button>
+        </form>
+        <div style="text-align:center;margin-top:16px;">
+            <a href="{url_for('index')}" style="color:var(--muted);font-size:0.9rem;"><i class="fa-solid fa-arrow-right"></i> العودة للرئيسية</a>
+        </div>
+    </div>
+    '''
+    return render_page(tool['title'], content)
 
+def parse_page_ranges(range_str, total_pages):
+    pages = set()
+    for part in range_str.replace(' ', '').split(','):
+        if '-' in part:
+            s, e = part.split('-', 1)
+            for i in range(int(s), int(e) + 1):
+                if 1 <= i <= total_pages:
+                    pages.add(i - 1)
+        elif part.isdigit():
+            i = int(part)
+            if 1 <= i <= total_pages:
+                pages.add(i - 1)
+    return sorted(pages)
 
-@app.route("/reset-image-quota", methods=["POST"])
-def reset_image_quota():
-    ip_addr = get_client_ip()
-    image_usage_by_ip[ip_addr] = 0
-    return jsonify({"remaining_images": IMAGE_LIMIT})
+def save_record(tool_slug, original_name, output_filename):
+    path = OUTPUT_DIR / output_filename
+    size = path.stat().st_size if path.exists() else 0
+    with get_db() as conn:
+        conn.execute(
+            'INSERT INTO files (user_id, tool_slug, original_name, output_filename, file_size) VALUES (?, ?, ?, ?, ?)',
+            (session.get('user_id'), tool_slug, original_name, output_filename, size)
+        )
+        conn.commit()
 
+def process_tool(slug, tool):
+    pypdf = get_pypdf()
+    fitz = get_fitz()
+    Image = get_pil()
 
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=5000, debug=True)
+    # نص إلى PDF لا يحتاج رفع ملف
+    if slug == 'text-to-pdf':
+        text = request.form.get('raw_text', '').strip()
+        if not text:
+            raise ValueError('يرجى إدخال نص.')
+        out_name = generate_safe_name('pdf')
+        doc = fitz.open()
+        page = doc.new_page()
+        page.insert_textbox(fitz.Rect(40, 40, 555, 800), text, fontsize=12)
+        doc.save(OUTPUT_DIR / out_name)
+        doc.close()
+        save_record(slug, 'text_document.pdf', out_name)
+        return redirect(url_for('result_view', filename=out_name))
+
+    files = request.files.getlist('files')
+    if not files or not files[0].filename:
+        raise ValueError('يرجى اختيار ملف واحد على الأقل.')
+
+    saved_inputs = []
+    for f in files:
+        if not allowed_file(f.filename):
+            raise ValueError(f'نوع الملف غير مدعوم: {f.filename}')
+        ext = f.filename.rsplit('.', 1)[1].lower()
+        in_name = generate_safe_name(ext)
+        in_path = UPLOAD_DIR / in_name
+        f.save(in_path)
+        saved_inputs.append((in_path, secure_filename(f.filename)))
+
+    first_path, first_orig = saved_inputs[0]
+    out_name = generate_safe_name('pdf')
+
+    if slug == 'merge':
+        writer = pypdf.PdfWriter()
+        for p, _ in saved_inputs:
+            writer.append(str(p))
+        with open(OUTPUT_DIR / out_name, 'wb') as out:
+            writer.write(out)
+
+    elif slug == 'split':
+        out_name = generate_safe_name('zip')
+        reader = pypdf.PdfReader(str(first_path))
+        with zipfile.ZipFile(OUTPUT_DIR / out_name, 'w') as zf:
+            for i, page in enumerate(reader.pages):
+                w = pypdf.PdfWriter()
+                w.add_page(page)
+                buf = io.BytesIO()
+                w.write(buf)
+                zf.writestr(f'page_{i+1}.pdf', buf.getvalue())
+
+    elif slug == 'extract':
+        reader = pypdf.PdfReader(str(first_path))
+        indices = parse_page_ranges(request.form.get('pages', ''), len(reader.pages))
+        if not indices: raise ValueError('أرقام الصفحات غير صالحة.')
+        writer = pypdf.PdfWriter()
+        for i in indices:
+            writer.add_page(reader.pages[i])
+        with open(OUTPUT_DIR / out_name, 'wb') as out:
+            writer.write(out)
+
+    elif slug == 'delete':
+        reader = pypdf.PdfReader(str(first_path))
+        to_del = set(parse_page_ranges(request.form.get('pages', ''), len(reader.pages)))
+        writer = pypdf.PdfWriter()
+        for i, page in enumerate(reader.pages):
+            if i not in to_del:
+                writer.add_page(page)
+        with open(OUTPUT_DIR / out_name, 'wb') as out:
+            writer.write(out)
+
+    elif slug == 'rotate':
+        angle = int(request.form.get('angle', 90))
+        reader = pypdf.PdfReader(str(first_path))
+        writer = pypdf.PdfWriter()
+        for page in reader.pages:
+            page.rotate(angle)
+            writer.add_page(page)
+        with open(OUTPUT_DIR / out_name, 'wb') as out:
+            writer.write(out)
+
+    elif slug == 'duplicate':
+        pnum = int(request.form.get('page_num', 1)) - 1
+        copies = int(request.form.get('copies', 2))
+        reader = pypdf.PdfReader(str(first_path))
+        writer = pypdf.PdfWriter()
+        for i, page in enumerate(reader.pages):
+            writer.add_page(page)
+            if i == pnum:
+                for _ in range(copies):
+                    writer.add_page(page)
+        with open(OUTPUT_DIR / out_name, 'wb') as out:
+            writer.write(out)
+
+    elif slug == 'compress':
+        doc = fitz.open(str(first_path))
+        doc.save(OUTPUT_DIR / out_name, garbage=4, deflate=True)
+        doc.close()
+
+    elif slug == 'watermark':
+        wm_text = request.form.get('watermark_text', 'WARAQA')
+        doc = fitz.open(str(first_path))
+        for page in doc:
+            rect = page.rect
+            page.insert_text(
+                fitz.Point(rect.width / 4, rect.height / 2),
+                wm_text, fontsize=38, color=(0.5, 0.5, 0.5), rotate=45
+            )
+        doc.save(OUTPUT_DIR / out_name)
+        doc.close()
+
+    elif slug == 'page-numbers':
+        doc = fitz.open(str(first_path))
+        for i, page in enumerate(doc):
+            rect = page.rect
+            page.insert_text(
+                fitz.Point(rect.width / 2 - 15, rect.height - 25),
+                f"{i+1} / {len(doc)}", fontsize=11, color=(0.2, 0.2, 0.2)
+            )
+        doc.save(OUTPUT_DIR / out_name)
+        doc.close()
+
+    elif slug == 'protect':
+        pw = request.form.get('password', '')
+        reader = pypdf.PdfReader(str(first_path))
+        writer = pypdf.PdfWriter()
+        writer.append_pages_from_reader(reader)
+        writer.encrypt(pw)
+        with open(OUTPUT_DIR / out_name, 'wb') as out:
+            writer.write(out)
+
+    elif slug == 'unlock':
+        pw = request.form.get('password', '')
+        reader = pypdf.PdfReader(str(first_path))
+        if reader.is_encrypted:
+            res = reader.decrypt(pw)
+            if res == 0: raise ValueError('كلمة المرور غير صحيحة.')
+        writer = pypdf.PdfWriter()
+        writer.append_pages_from_reader(reader)
+        with open(OUTPUT_DIR / out_name, 'wb') as out:
+            writer.write(out)
+
+    elif slug == 'img-to-pdf':
+        imgs = [Image.open(str(p)).convert('RGB') for p, _ in saved_inputs]
+        imgs[0].save(OUTPUT_DIR / out_name, save_all=True, append_images=imgs[1:])
+
+    elif slug == 'pdf-to-jpg':
+        out_name = generate_safe_name('zip')
+        doc = fitz.open(str(first_path))
+        with zipfile.ZipFile(OUTPUT_DIR / out_name, 'w') as zf:
+            for i, page in enumerate(doc):
+                pix = page.get_pixmap(dpi=150)
+                zf.writestr(f'page_{i+1}.jpg', pix.tobytes('jpeg'))
+        doc.close()
+
+    elif slug == 'pdf-to-text':
+        out_name = generate_safe_name('txt')
+        doc = fitz.open(str(first_path))
+        text = "\n\n".join(page.get_text() for page in doc)
+        doc.close()
+        (OUTPUT_DIR / out_name).write_text(text, encoding='utf-8')
+
+    elif slug == 'pdf-to-word':
+        from docx import Document
+        out_name = generate_safe_name('docx')
+        doc = fitz.open(str(first_path))
+        word = Document()
+        for i, page in enumerate(doc):
+            word.add_heading(f'صفحة {i+1}', level=2)
+            word.add_paragraph(page.get_text())
+        doc.close()
+        word.save(OUTPUT_DIR / out_name)
+
+    elif slug == 'extract-images':
+        out_name = generate_safe_name('zip')
+        doc = fitz.open(str(first_path))
+        count = 0
+        with zipfile.ZipFile(OUTPUT_DIR / out_name, 'w') as zf:
+            for i, page in enumerate(doc):
+                for img_idx, img in enumerate(page.get_images(full=True)):
+                    base_img = doc.extract_image(img[0])
+                    zf.writestr(f'img_p{i+1}_{img_idx+1}.{base_img["ext"]}', base_img['image'])
+                    count += 1
+        doc.close()
+        if count == 0:
+            raise ValueError('لم يتم العثور على صور مضمنة داخل هذا المستند.')
+
+    elif slug == 'ai-summary':
+        out_name = generate_safe_name('txt')
+        doc = fitz.open(str(first_path))
+        full_text = "\n".join(page.get_text() for page in doc)
+        doc.close()
+        sentences = [s.strip() for s in full_text.replace('\n', ' ').split('.') if len(s.strip()) > 25]
+        summary = "ملخص المستند (استخراج تلقائي لأهم الجمل):\n\n"
+        summary += "\n- ".join(sentences[:8]) if sentences else "لم يتم العثور على نصوص كافية لتلخيصها."
+        (OUTPUT_DIR / out_name).write_text(summary, encoding='utf-8')
+
+    # تنظيف ملفات الرفع المؤقتة
+    for p, _ in saved_inputs:
+        try: p.unlink()
+        except OSError: pass
+
+    save_record(slug, first_orig, out_name)
+    return redirect(url_for('result_view', filename=out_name))
+
+@app.route('/result/<filename>')
+def result_view(filename):
+    path = OUTPUT_DIR / secure_filename(filename)
+    if not path.exists():
+        abort(404)
+    size_kb = round(path.stat().st_size / 1024, 1)
+    content = f'''
+    <div class="panel" style="text-align:center;">
+        <div style="width:70px;height:70px;border-radius:50%;background:var(--primary-light);color:var(--primary);display:grid;place-items:center;margin:0 auto 16px;font-size:2rem;">
+            <i class="fa-solid fa-check"></i>
+        </div>
+        <h2>تمت المعالجة بنجاح!</h2>
+        <p style="color:var(--muted);margin:10px 0 22px;">الملف جاهز للتحميل (الحجم: {size_kb} KB)</p>
+        <div style="display:flex;gap:12px;justify-content:center;flex-wrap:wrap;">
+            <a href="{url_for('download_file', filename=filename)}" class="btn btn-primary"><i class="fa-solid fa-download"></i> تحميل الملف الآن</a>
+            <a href="{url_for('index')}" class="btn btn-outline">العودة للرئيسية</a>
+        </div>
+    </div>
+    '''
+    return render_page('النتيجة', content)
+
+@app.route('/download/<filename>')
+def download_file(filename):
+    safe = secure_filename(filename)
+    path = OUTPUT_DIR / safe
+    if not path.exists():
+        abort(404)
+    return send_file(path, as_attachment=True, download_name=f'WARAQA_{safe}')
+
+# ================== الحسابات ولوحة التحكم ==================
+@app.route('/register', methods=['GET', 'POST'])
+def register():
+    if request.method == 'POST':
+        name = request.form.get('name', '').strip()
+        email = request.form.get('email', '').strip().lower()
+        pw = request.form.get('password', '')
+        if not name or not email or len(pw) < 6:
+            flash('يرجى إدخال جميع البيانات (كلمة المرور 6 أحرف على الأقل).', 'danger')
+        else:
+            try:
+                with get_db() as conn:
+                    conn.execute(
+                        'INSERT INTO users (name, email, password_hash) VALUES (?, ?, ?)',
+                        (name, email, generate_password_hash(pw))
+                    )
+                    conn.commit()
+                flash('تم إنشاء حسابك بنجاح! يمكنك تسجيل الدخول الآن.', 'success')
+                return redirect(url_for('login'))
+            except sqlite3.IntegrityError:
+                flash('البريد الإلكتروني مسجل مسبقاً.', 'danger')
+
+    content = '''
+    <div class="panel" style="max-width:460px;">
+        <h2 style="margin-bottom:16px;">إنشاء حساب جديد</h2>
+        <form method="POST">
+            <div class="form-group"><label>الاسم الكامل</label><input type="text" name="name" class="form-control" required></div>
+            <div class="form-group"><label>البريد الإلكتروني</label><input type="email" name="email" class="form-control" required></div>
+            <div class="form-group"><label>كلمة المرور</label><input type="password" name="password" class="form-control" required></div>
+            <button type="submit" class="btn btn-primary" style="width:100%;">تسجيل</button>
+        </form>
+        <p style="text-align:center;margin-top:14px;font-size:0.9rem;">لديك حساب؟ <a href="/login" style="color:var(--primary);font-weight:700;">تسجيل الدخول</a></p>
+    </div>
+    '''
+    return render_page('إنشاء حساب', content)
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    if request.method == 'POST':
+        email = request.form.get('email', '').strip().lower()
+        pw = request.form.get('password', '')
+        with get_db() as conn:
+            user = conn.execute('SELECT * FROM users WHERE email = ?', (email,)).fetchone()
+        if user and check_password_hash(user['password_hash'], pw):
+            session['user_id'] = user['id']
+            session['user_name'] = user['name']
+            flash(f'أهلاً بك يا {user["name"]}!', 'success')
+            return redirect(url_for('dashboard'))
+        flash('بيانات الدخول غير صحيحة.', 'danger')
+
+    content = '''
+    <div class="panel" style="max-width:460px;">
+        <h2 style="margin-bottom:16px;">تسجيل الدخول</h2>
+        <form method="POST">
+            <div class="form-group"><label>البريد الإلكتروني</label><input type="email" name="email" class="form-control" required></div>
+            <div class="form-group"><label>كلمة المرور</label><input type="password" name="password" class="form-control" required></div>
+            <button type="submit" class="btn btn-primary" style="width:100%;">دخول</button>
+        </form>
+        <p style="text-align:center;margin-top:14px;font-size:0.9rem;">مستخدم جديد؟ <a href="/register" style="color:var(--primary);font-weight:700;">أنشئ حساباً</a></p>
+    </div>
+    '''
+    return render_page('تسجيل الدخول', content)
+
+@app.route('/logout')
+def logout():
+    session.clear()
+    flash('تم تسجيل الخروج بنجاح.', 'success')
+    return redirect(url_for('index'))
+
+@app.route('/dashboard')
+@login_required
+def dashboard():
+    with get_db() as conn:
+        rows = conn.execute(
+            'SELECT * FROM files WHERE user_id = ? ORDER BY created_at DESC LIMIT 50',
+            (session['user_id'],)
+        ).fetchall()
+    total_size = round(sum(r['file_size'] for r in rows) / (1024 * 1024), 2)
+    table_rows = ''.join(f'''
+        <tr>
+            <td>{r['tool_slug']}</td>
+            <td>{r['original_name']}</td>
+            <td>{round(r['file_size']/1024, 1)} KB</td>
+            <td><a href="{url_for('download_file', filename=r['output_filename'])}" style="color:var(--primary);font-weight:700;">تحميل</a></td>
+        </tr>
+    ''' for r in rows) or '<tr><td colspan="4" style="text-align:center;color:var(--muted);">لا توجد عمليات بعد.</td></tr>'
+
+    content = f'''
+    <h1 class="section-title">مرحباً، {session.get('user_name')}</h1>
+    <div class="grid" style="margin-bottom:24px;">
+        <div class="card"><h3>إجمالي العمليات</h3><p style="font-size:1.6rem;color:var(--primary);font-weight:800;">{len(rows)}</p></div>
+        <div class="card"><h3>المساحة المستخدمة</h3><p style="font-size:1.6rem;color:var(--primary);font-weight:800;">{total_size} MB</p></div>
+    </div>
+    <div class="panel" style="max-width:100%;">
+        <h3>آخر الملفات المعالجة</h3>
+        <div class="table-wrap">
+            <table>
+                <thead><tr><th>الأداة</th><th>الملف الأصلي</th><th>الحجم</th><th>إجراء</th></tr></thead>
+                <tbody>{table_rows}</tbody>
+            </table>
+        </div>
+    </div>
+    '''
+    return render_page('لوحة التحكم', content)
+
+# ================== الصفحات الإضافية ==================
+@app.route('/pricing')
+def pricing():
+    content = '''
+    <h1 class="section-title">خطط الأسعار</h1>
+    <div class="grid">
+        <div class="card"><h3>الخطة المجانية</h3><p>جميع الأدوات الأساسية حتى 30 ميجابايت للملف.</p><strong style="font-size:1.4rem;color:var(--primary);">0$ / شهرياً</strong></div>
+        <div class="card"><h3>الخطة الاحترافية</h3><p>ملفات أكبر، أولوية المعالجة، وتخزين سحابي طويل الأمد.</p><strong style="font-size:1.4rem;color:var(--primary);">قريباً</strong></div>
+    </div>
+    '''
+    return render_page('الأسعار', content)
+
+@app.route('/about')
+def about():
+    return render_page('من نحن', '<div class="panel"><h2>عن وَرَقة | WARAQA</h2><p style="margin-top:10px;color:var(--muted);">منصة عربية متخصصة في إدارة وتحويل ملفات PDF بسهولة وأمان تام.</p></div>')
+
+@app.route('/faq')
+def faq():
+    return render_page('الأسئلة الشائعة', '<div class="panel"><h2>الأسئلة الشائعة</h2><p style="margin-top:10px;"><strong>هل ملفاتي آمنة؟</strong> نعم، يتم حذف الملفات المرفوعة المؤقتة تلقائياً بعد المعالجة.</p></div>')
+
+@app.route('/privacy')
+def privacy():
+    return render_page('سياسة الخصوصية', '<div class="panel"><h2>سياسة الخصوصية</h2><p style="margin-top:10px;color:var(--muted);">لا نشارك ملفاتك أو بياناتك مع أي طرف ثالث.</p></div>')
+
+@app.route('/terms')
+def terms():
+    return render_page('شروط الاستخدام', '<div class="panel"><h2>شروط الاستخدام</h2><p style="margin-top:10px;color:var(--muted);">باستخدامك المنصة فأنت توافق على عدم رفع أي ملفات ضارة أو مخالفة.</p></div>')
+
+@app.errorhandler(404)
+def err_404(e):
+    return render_page('404', '<div class="panel" style="text-align:center;"><h1>404</h1><p>الصفحة غير موجودة.</p><a href="/" class="btn btn-primary" style="margin-top:12px;">الرئيسية</a></div>'), 404
+
+@app.errorhandler(500)
+def err_500(e):
+    return render_page('500', '<div class="panel" style="text-align:center;"><h1>500</h1><p>حدث خطأ غير متوقع في الخادم.</p></div>'), 500
+
+if __name__ == '__main__':
+    print("🚀 تشغيل منصة وَرَقة | WARAQA على: http://127.0.0.1:5000")
+    app.run(host='0.0.0.0', port=5000, debug=False)
