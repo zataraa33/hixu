@@ -1,3 +1,7 @@
-flask
-requests
-gunicorn
+Flask==3.0.3
+Werkzeug==3.0.3
+PyMuPDF==1.24.9
+pypdf==4.3.1
+Pillow==10.4.0
+python-docx==1.1.2
+openpyxl==3.1.5
